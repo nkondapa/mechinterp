@@ -24,18 +24,25 @@ num_samples = 100
 
 temp_samps = np.random.choice(templates, size=num_samples, replace=True)
 
-dataset = []
+prompts = []
+base_prompts = []
 labels = []
 for ts in temp_samps:
-    name_samps = np.random.choice(names, size=2, replace=False)
+    name_samps = np.random.choice(names, size=3, replace=False)
     object_samp = np.random.choice(objects, size=1, replace=False)[0]
     place_samp = np.random.choice(places, size=1, replace=False)[0]
-    sentence = ts.replace('[A]', name_samps[0]).replace('[B]', name_samps[1]).replace('[OBJECT]', object_samp).replace('[PLACE]', place_samp)
-    print(sentence)
-    dataset.append(sentence)
-    labels.append([name_samps[1], name_samps[0]])
+    prompt = ts.replace('[A]', name_samps[0]).replace('[B]', name_samps[1]).replace('[OBJECT]', object_samp).replace('[PLACE]', place_samp)
+    prompt = prompt.replace('[C]', name_samps[1]).replace(' [D]', '')
+    print(prompt)
+    prompts.append(prompt)
+    labels.append([' ' + name_samps[1], ' ' + name_samps[0]])
+    abc = ts.replace('[A]', name_samps[0]).replace('[B]', name_samps[1]).replace('[OBJECT]', object_samp).replace('[PLACE]', place_samp)
+    abc = abc.replace('[C]', name_samps[2]).replace(' [D]', '')
+    print(abc)
+    print()
+    base_prompts.append(abc)
 
-out = {'prompts': dataset, 'labels': labels, 'meta': {'label_order': ['DO', 'IOI']}}
+out = {'prompts': prompts, 'labels': labels, "base_prompts": base_prompts, 'meta': {'label_order': ['DO', 'IOI']}}
 
-with open('./dataset.json', 'w') as f:
+with open('./ioi_dataset.json', 'w') as f:
     json.dump(out, f)
