@@ -41,7 +41,8 @@ fwd_hooks = [
 ]
 tokens = model.to_tokens(prompts, prepend_bos=prepend_bos)
 attn_mask = (base_tokens != model.tokenizer.eos_token_id).type(torch.int)
-logits = model.run_with_hooks(tokens, fwd_hooks=fwd_hooks, attention_mask=attn_mask)
+# logits = model.run_with_hooks(tokens, fwd_hooks=fwd_hooks, attention_mask=attn_mask)
+logits, ioi_cache = model.run_with_cache(tokens, attention_mask=attn_mask)
 model.reset_hooks()
 
 eos_mask = (tokens == model.tokenizer.eos_token_id).type(torch.int)
@@ -106,3 +107,119 @@ axes.set_ylabel('Layer')
 axes.set_title('Path Patching Scores')
 fig.colorbar(im, ax=axes)
 plt.show()
+
+#### Visualize top heads attention
+
+attn_dict = {}
+def collect_attn(act, hook):
+    attn_dict[hook.name] = act
+
+fwd_hooks = [
+    (f"blocks.{li}.attn.hook_pattern", collect_attn) for li in range(model.cfg.n_layers)
+]
+# tokens = model.to_tokens(prompts, prepend_bos=prepend_bos)
+# attn_mask = (base_tokens != model.tokenizer.eos_token_id).type(torch.int)
+model.reset_hooks()
+logits = model.run_with_hooks(tokens, fwd_hooks=fwd_hooks, attention_mask=attn_mask)
+model.reset_hooks()
+str_tokens = []
+[str_tokens.append(model.to_str_tokens(tokens[i])) for i in range(len(tokens))]
+ioi_indices = torch.tensor([np.where(np.array(str_tokens[i]) == labels[i][1])[0].item() for i in range(tokens.shape[0])]).squeeze().to(last_token_indices.device)
+do_indices = torch.tensor(np.array([np.where(np.array(str_tokens[i]) == labels[i][0])[0] for i in range(tokens.shape[0])]).squeeze()).to(last_token_indices.device)
+
+ioi_attn = []
+do_attn = []
+for key in attn_dict.keys():
+    attn = attn_dict[key]
+    lti = last_token_indices[i]
+    N, H, S, _ = attn.shape
+    lt_attn = torch.gather(attn, 2, index=last_token_indices.reshape(-1, 1, 1, 1).expand(N, H, 1, S)).squeeze()
+    lt_to_ioi_attn = torch.gather(lt_attn, 2, index=ioi_indices.reshape(-1, 1, 1).expand(N, H, 1)).squeeze()
+    lt_to_do_attn = torch.gather(lt_attn, 2, index=do_indices[:, -1].reshape(-1, 1, 1).expand(N, H, 1)).squeeze()
+    print(lt_to_ioi_attn.mean(0))
+    ioi_attn.append(lt_to_ioi_attn)
+    do_attn.append(lt_to_do_attn)
+
+lab_tokens = model.to_tokens(labels, prepend_bos=prepend_bos)
+ioi_attn = torch.stack(ioi_attn).cpu()
+do_attn = torch.stack(do_attn).cpu()
+fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+im = axes[0].imshow(ioi_attn.mean(1), cmap='bwr')
+im = axes[1].imshow(do_attn.mean(1), cmap='bwr')
+axes[0].set_title('IO Token Attention')
+axes[1].set_title('DO Token Attention')
+plt.colorbar(im, ax=axes)
+plt.show()
+
+
+write_scores = []
+for li in range(model.cfg.n_layers):
+    head_delta = torch.einsum('nshd,hdo->nhso', ioi_cache[f'blocks.{li}.attn.hook_z'], model.blocks[li].attn.W_O)
+    write_mat = head_delta @ model.W_U
+    write_score = torch.gather(write_mat.cpu(), 3, index=lab_tokens[:, 1].reshape(-1, 1, 1, 1).expand(N, H, S, 1).cpu()).squeeze()
+    write_score = torch.gather(write_score, 2, index=last_token_indices.reshape(-1, 1, 1).expand(N, H, 1).cpu()).squeeze()
+    write_scores.append(write_score)
+
+write_scores = torch.stack(write_scores)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+im = axes[0].scatter(ioi_attn.flatten(), write_scores.flatten(), c=scores.unsqueeze(1).repeat(1, N, 1))
+im = axes[1].scatter(do_attn.flatten(), write_scores.flatten(), c=scores.unsqueeze(1).repeat(1, N, 1))
+plt.colorbar(im, ax=plt.gca())
+plt.show()
+
+name_indices = torch.cat([ioi_indices[:, None], do_indices], dim=1).cpu()
+act = ioi_cache['blocks.0.hook_mlp_out']  # [N, seq, d_model]
+copy_scores = []
+for li in range(model.cfg.n_layers):
+    # act = ioi_cache[f'blocks.{li}.hook_resid_pre']
+    VO = torch.einsum('hmd,hdn->hmn', model.blocks[li].attn.W_V, model.blocks[li].attn.W_O)
+    # head_out = torch.einsum('nsm, hmo->nhso', act, OV)
+    # head_out = model.ln_final(head_out)
+    # logits = (head_out @ model.W_U).cpu()
+
+    head_copy_scores = []
+    for hi in range(model.cfg.n_heads):
+        copy_score = 0
+
+        for i in range(N):
+            # Get the 3 name positions for this sample
+            # (assuming you have IO, S1, S2 positions)
+            name_positions = name_indices[i]  # e.g., [IO_pos, S1_pos, S2_pos]
+
+            for ni, name_pos in enumerate(name_positions):
+                # 1. Get residual stream at this name position
+                resid_at_name = act[i, name_pos, :]  # [d_model]
+
+                # 2. Apply OV matrix (simulate perfect attention)
+                head_output = resid_at_name @ VO[hi]  # [d_model]
+
+                # 3. Get logits
+                head_output_normed = model.ln_final(head_output)
+                logits = head_output_normed @ model.W_U  # [vocab]
+
+                # 4. Check if original name token in top-5
+                top5 = logits.topk(5).indices
+                original_name_token = lab_tokens[i, np.array([1, 0, 0])[ni]]  # Token at this position
+
+                if original_name_token in top5:
+                    copy_score += 1
+
+        copy_score /= (N * 3)  # Normalize by total checks
+        head_copy_scores.append(copy_score)
+        print(f'{li}.{hi} : {copy_score:.4f}')
+
+    copy_scores.append(head_copy_scores)
+
+copy_scores = torch.tensor(copy_scores)
+
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+im1 = axes[0].imshow(copy_scores.cpu(), cmap='bwr', vmin=0, vmax=1)
+im2 = axes[1].imshow(scores.cpu(), cmap='bwr', vmin=-0.5, vmax=0.5)
+axes[0].set_title('Copy Scores')
+axes[1].set_title('Path Patching Scores')
+plt.colorbar(im1, ax=axes[0])
+plt.colorbar(im2, ax=axes[1])
+plt.show()
+
